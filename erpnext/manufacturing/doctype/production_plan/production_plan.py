@@ -1335,14 +1335,19 @@ def get_subitems(
 			item.purchase_uom,
 			item_uom.conversion_factor,
 			bom.item.as_("main_bom_item"),
+			bom_item.is_phantom_item,
 		)
 		.where(
 			(bom.name == bom_no)
 			& (bom_item.is_sub_assembly_item == 0)
 			& (bom_item.docstatus < 2)
-			& (item.is_stock_item.isin([0, 1]) if include_non_stock_items else item.is_stock_item == 1)
+			& (
+				(item.is_stock_item.isin([0, 1]) if include_non_stock_items else item.is_stock_item == 1)
+				| (bom_item.is_phantom_item == 1)
+			)
 		)
 		.groupby(bom_item.item_code)
+		.orderby(bom_item.idx)
 	).run(as_dict=True)
 
 	for d in items:
@@ -1355,10 +1360,12 @@ def get_subitems(
 
 				item_details[d.item_code] = d
 
-		if data.get("include_exploded_items") and d.default_bom:
+		if d.is_phantom_item or (data.get("include_exploded_items") and d.default_bom):
 			if (
-				d.default_material_request_type in ["Manufacture", "Purchase"] and not d.is_sub_contracted
-			) or (d.is_sub_contracted and include_subcontracted_items):
+				(d.default_material_request_type in ["Manufacture", "Purchase"] and not d.is_sub_contracted)
+				or (d.is_sub_contracted and include_subcontracted_items)
+				or d.is_phantom_item
+			):
 				if d.qty > 0:
 					get_subitems(
 						doc,
@@ -1370,7 +1377,7 @@ def get_subitems(
 						include_subcontracted_items,
 						d.qty,
 					)
-	return item_details
+	return {key: value for key, value in item_details.items() if not value.get("is_phantom_item")}
 
 
 def get_material_request_items(
@@ -1631,6 +1638,23 @@ def get_items_for_material_requests(doc, warehouses=None, get_parent_warehouse_d
 		for d in doc.get("sub_assembly_items"):
 			sub_assembly_items[(d.get("production_item"), d.get("bom_no"))] += d.get("qty")
 
+		data = []
+		for row in doc.get("po_items"):
+			get_sub_assembly_items(
+				[],
+				frappe._dict(),
+				row.get("bom_no"),
+				data,
+				row.get("planned_qty"),
+				doc.get("company"),
+				warehouse=doc.get("sub_assembly_warehouse"),
+				skip_available_sub_assembly_item=doc.get("skip_available_sub_assembly_item"),
+				fetch_phantom_items=True,
+			)
+
+		for d in data:
+			sub_assembly_items[(d.get("production_item"), d.get("bom_no"))] += d.get("stock_qty")
+
 	for data in po_items:
 		if not data.get("include_exploded_items") and doc.get("sub_assembly_items"):
 			data["include_exploded_items"] = 1
@@ -1668,7 +1692,6 @@ def get_items_for_material_requests(doc, warehouses=None, get_parent_warehouse_d
 						sub_assembly_items,
 						planned_qty=planned_qty,
 					)
-
 				elif data.get("include_exploded_items") and include_subcontracted_items:
 					# fetch exploded items from BOM
 					item_details = get_exploded_items(
@@ -1698,7 +1721,7 @@ def get_items_for_material_requests(doc, warehouses=None, get_parent_warehouse_d
 				get_uom_conversion_factor(item_master.name, purchase_uom) if item_master.purchase_uom else 1.0
 			)
 
-			item_details[item_master.name] = frappe._dict(
+			item_details[item_master.item_code] = frappe._dict(
 				{
 					"item_name": item_master.item_name,
 					"default_bom": doc.bom,
@@ -1847,8 +1870,9 @@ def get_sub_assembly_items(
 	warehouse=None,
 	indent=0,
 	skip_available_sub_assembly_item=False,
+	fetch_phantom_items=False,
 ):
-	data = get_bom_children(parent=bom_no)
+	data = get_bom_children(parent=bom_no, return_all=False, fetch_phantom_items=fetch_phantom_items)
 	for d in data:
 		if d.expandable:
 			parent_item_code = frappe.get_cached_value("BOM", bom_no, "item")
@@ -1892,6 +1916,7 @@ def get_sub_assembly_items(
 						"projected_qty": bin_details[d.item_code][0].get("projected_qty", 0)
 						if bin_details.get(d.item_code)
 						else 0,
+						"main_bom": bom_no,
 					}
 				)
 			)
@@ -1907,6 +1932,7 @@ def get_sub_assembly_items(
 					warehouse,
 					indent=indent + 1,
 					skip_available_sub_assembly_item=skip_available_sub_assembly_item,
+					fetch_phantom_items=fetch_phantom_items,
 				)
 
 
@@ -2014,6 +2040,7 @@ def get_raw_materials_of_sub_assembly_items(
 			item.name.as_("item_code"),
 			bei.description,
 			bei.stock_uom,
+			bei.is_phantom_item,
 			bei.bom_no,
 			item.min_order_qty,
 			bei.source_warehouse,
@@ -2029,13 +2056,19 @@ def get_raw_materials_of_sub_assembly_items(
 			(bei.docstatus == 1)
 			& (bei.is_sub_assembly_item == 0)
 			& (bom.name == bom_no)
-			& (item.is_stock_item.isin([0, 1]) if include_non_stock_items else item.is_stock_item == 1)
+			& (
+				(item.is_stock_item.isin([0, 1]) if include_non_stock_items else item.is_stock_item == 1)
+				| (bei.is_phantom_item == 1)
+			)
 		)
 		.groupby(bei.item_code, bei.stock_uom)
 	).run(as_dict=True)
 
 	for item in items:
 		key = (item.item_code, item.bom_no)
+		if item.is_phantom_item:
+			sub_assembly_items[key] += item.get("qty")
+
 		if (item.bom_no and key not in sub_assembly_items) or (item.item_code in existing_sub_assembly_items):
 			continue
 
